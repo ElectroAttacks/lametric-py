@@ -154,28 +154,6 @@ sound = WebSound(
 )
 ```
 
-### Pushing content to a custom "Local Push" widget (Private API v1)
-
-Custom [indicator apps](https://developer.lametric.com) with their
-"Communication type" set to **Local Push** accept content pushed directly
-over the local network. This uses the undocumented **Private API v1**
-(`/api/v1/dev/widget/update`), authenticated with the per-app access token
-shown on the app's details page instead of the device API key:
-
-```python
-await device.push_widget_content(
-    app_id="com.lametric.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-    widget_id="1",
-    access_token="app-specific-access-token",
-    frames=[SimpleFrame(icon=3219, text="42")],
-)
-```
-
-`frames` accepts the same `SimpleFrame`, `GoalFrame`, and `SpikeChartFrame`
-types used for notifications. This only works for custom apps you created
-yourself — built-in LaMetric apps do not accept pushed content, and "Poll"
-apps must be updated at their configured data URL instead.
-
 ## Cloud Client
 
 `LaMetricCloud` wraps `developer.lametric.com` with bearer-token authentication.
@@ -232,11 +210,20 @@ asyncio.run(main())
 ### Pairing (obtaining a key/password without the device API key)
 
 Some operations (or older devices) require a web-admin login obtained via a
-physical button press on the device, instead of reusing the Device API v2 key:
+challenge confirmed on/for the device, instead of reusing the Device API v2
+key. Depending on the device, the challenge is a physical button press, the
+device password, or a color pick (the device shows one of the offered colors):
 
 ```python
 async with LaMetricPrivateDevice(host="192.168.1.42") as device:
-    challenge = await device.request_login()  # user presses the device button
+    challenge = await device.request_login()
+
+    if challenge.colors:  # color pick: hex values without "#"
+        await device.answer_login_color(challenge.uuid, shown_color)
+    elif challenge.type == "password":
+        await device.answer_login_password(challenge.uuid, device_password)
+    # otherwise the user presses the physical button on the device
+
     while await device.login_state(challenge.uuid) == "in-progress":
         ...  # poll, e.g. with asyncio.sleep(1)
 
@@ -257,11 +244,7 @@ await device.update_widget_settings(
     changes={"color.scheme": "blue", "speed": 7},
 )
 
-await device.clone_widget(package="com.lametric.xxxx", widget="w1")
 await device.delete_widget(package="com.lametric.xxxx", widget="w1")
-
-order = await device.get_app_order()
-await device.put_app_order(order)
 ```
 
 ### DMX (SKY)
