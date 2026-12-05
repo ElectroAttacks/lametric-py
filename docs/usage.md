@@ -154,6 +154,28 @@ sound = WebSound(
 )
 ```
 
+### Pushing content to a custom "Local Push" widget (Private API v1)
+
+Custom [indicator apps](https://developer.lametric.com) with their
+"Communication type" set to **Local Push** accept content pushed directly
+over the local network. This uses the undocumented **Private API v1**
+(`/api/v1/dev/widget/update`), authenticated with the per-app access token
+shown on the app's details page instead of the device API key:
+
+```python
+await device.push_widget_content(
+    app_id="com.lametric.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    widget_id="1",
+    access_token="app-specific-access-token",
+    frames=[SimpleFrame(icon=3219, text="42")],
+)
+```
+
+`frames` accepts the same `SimpleFrame`, `GoalFrame`, and `SpikeChartFrame`
+types used for notifications. This only works for custom apps you created
+yourself — built-in LaMetric apps do not accept pushed content, and "Poll"
+apps must be updated at their configured data URL instead.
+
 ## Cloud Client
 
 `LaMetricCloud` wraps `developer.lametric.com` with bearer-token authentication.
