@@ -14,9 +14,11 @@ the device's own web admin use a private API on plain HTTP port 80 instead:
 The private API accepts the device API key (the one used for ``/api/v2``),
 sent as cookie ``authorization=<api key>:`` like the web admin does. This is
 undocumented, reverse-engineered behaviour: response shapes are not covered
-by LaMetric's official API reference, may differ across firmware versions,
-and are therefore returned as loosely-typed ``dict``/``list`` objects rather
-than typed models.
+by LaMetric's official API reference and may differ across firmware
+versions. Most endpoints therefore return loosely-typed ``dict``/``list``
+objects rather than typed models; ``LoginChallenge`` and
+``DeviceSettingsPage`` are the exceptions, since those two shapes are either
+stable (documented below) or built by this client itself.
 """
 
 from __future__ import annotations
@@ -28,13 +30,17 @@ import json as jsonlib
 import posixpath
 import re
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from logging import Logger
-from typing import Any, Self
+from typing import Any, Self, cast
+from urllib.parse import quote
 
 import aiohttp
 import backoff
 from aiohttp import hdrs
+from mashumaro import field_options
+from mashumaro.config import BaseConfig
+from mashumaro.mixins.orjson import DataClassORJSONMixin
 
 from .exceptions import (
     LaMetricPrivateApiAuthError,
@@ -46,6 +52,10 @@ DEFAULT_REQUEST_TIMEOUT = 20  # the SKY saves before it answers and can be slow
 
 _NUMBER = re.compile(r"-?\d+(\.\d+)?")
 _SCRIPT = re.compile(r"""<script[^>]+src=["']([^"']+\.js)["']""")
+
+# Arbitrary JSON value: used for private API payloads whose shape is
+# app-specific or otherwise not stable enough to model as a dataclass.
+type JSONValue = dict[str, Any] | list[Any] | str | int | float | bool | None
 
 
 def coerce_like(current: Any, new: Any) -> Any:
@@ -109,6 +119,35 @@ def resolve_script(page_dir: str, src: str) -> str:
     return posixpath.normpath(f"{page_dir.rstrip('/')}/{path}")
 
 
+@dataclass(kw_only=True)
+class LoginChallenge(DataClassORJSONMixin):
+    """A pending web-admin login challenge, returned by ``request_login()``."""
+
+    uuid: str
+    type: str
+    duration: int | None = None
+    state: str | None = None
+
+    class Config(BaseConfig):
+        omit_none = True
+
+
+@dataclass(kw_only=True)
+class DeviceSettingsPage(DataClassORJSONMixin):
+    """A single settings-page entry, as flattened by ``get_device_settings()``."""
+
+    # Renamed because "class" is a reserved Python keyword.
+    control: str = field(metadata=field_options(alias="class"))
+    title: str
+    id: str | None = None
+    section: str | None = None
+
+    class Config(BaseConfig):
+        serialize_by_alias = True
+        allow_deserialization_not_by_alias = True
+        omit_none = True
+
+
 @dataclass
 class LaMetricPrivateDevice:
     """Client for the undocumented local LaMetric private API (port 80)."""
@@ -150,7 +189,7 @@ class LaMetricPrivateDevice:
         *,
         json: Any = None,
         authorised: bool = True,
-    ) -> Any:
+    ) -> JSONValue:
         """Execute a request against the private API and return the parsed body.
 
         Retries up to three times on connection errors using exponential
@@ -203,13 +242,19 @@ class LaMetricPrivateDevice:
             return None
 
         try:
-            return jsonlib.loads(text)
+            return cast(JSONValue, jsonlib.loads(text))
         except ValueError:
             return text
 
+    @backoff.on_exception(
+        backoff.expo, LaMetricPrivateApiConnectionError, max_tries=3, logger=logger
+    )
     async def download(self, url: str, max_bytes: int = 512 * 1024) -> bytes:
-        """Download a file the device serves (e.g. an icon image)."""
+        """Download a file the device serves (e.g. an icon image).
 
+        Retries up to three times on connection errors using exponential
+        backoff, matching ``_request()``.
+        """
         if self.session is None:
             self.session = aiohttp.ClientSession()
             self._close_session = True
@@ -255,28 +300,31 @@ class LaMetricPrivateDevice:
 
     # Login as the web portal ------------------------------------------
 
-    async def request_login(self, group: str = "web_admin") -> dict[str, Any]:
+    async def request_login(self, group: str = "web_admin") -> LoginChallenge:
         """Start the web portal's login: the SKY asks for a button press.
 
         Returns the challenge: ``uuid``, ``type`` ("button" or "password"),
         ``duration`` (seconds) and its state.
         """
         data = await self._request(
-            hdrs.METH_POST, f"/api/v1/user/request?group={group}", authorised=False
+            hdrs.METH_POST,
+            f"/api/v1/user/request?group={quote(group, safe='')}",
+            authorised=False,
         )
         challenge = data.get("challenge") if isinstance(data, dict) else None
 
         if not isinstance(challenge, dict) or not challenge.get("uuid"):
             raise LaMetricPrivateApiError(f"Unexpected login answer: {data}")
 
-        return challenge
+        return LoginChallenge.from_dict(challenge)
 
     async def login_state(self, uuid: str) -> str:
         """State of a login: "in-progress", "resolved", "canceled", "expired"."""
         data = await self._request(
             hdrs.METH_GET, f"/api/v1/user/challenge/{uuid}", authorised=False
         )
-        return str((data or {}).get("state") or (data or {}).get("status") or "")
+        state = data if isinstance(data, dict) else {}
+        return str(state.get("state") or state.get("status") or "")
 
     async def answer_login(self, uuid: str, answer: dict[str, Any]) -> None:
         """Answer a login that asks for the device password."""
@@ -306,8 +354,7 @@ class LaMetricPrivateDevice:
 
     async def get_app(self, package: str) -> dict[str, Any]:
         """Return the app description including all widgets and settings."""
-        data = await self._request(hdrs.METH_GET, f"/api/v1/apps/{package}")
-        return data if isinstance(data, dict) else {}
+        return await self._get_dict(f"/api/v1/apps/{package}")
 
     async def get_apps_status(self) -> list[dict[str, Any]]:
         """Return all installed packages with their install state."""
@@ -316,10 +363,7 @@ class LaMetricPrivateDevice:
 
     async def get_widget_settings(self, package: str, widget: str) -> dict[str, Any]:
         """Return the settings object of one widget."""
-        data = await self._request(
-            hdrs.METH_GET, f"/api/v1/apps/{package}/{widget}/settings"
-        )
-        return data if isinstance(data, dict) else {}
+        return await self._get_dict(f"/api/v1/apps/{package}/{widget}/settings")
 
     async def put_widget_settings(
         self, package: str, widget: str, settings: dict[str, Any]
@@ -371,7 +415,7 @@ class LaMetricPrivateDevice:
 
         await self._request(hdrs.METH_POST, "/api/v1/apps/order", json=order)
 
-    async def get_app_resource(self, package: str, path: str) -> Any:
+    async def get_app_resource(self, package: str, path: str) -> JSONValue:
         """Return a JSON resource bundled with an app (e.g. a pattern list)."""
         return await self._request(hdrs.METH_GET, f"/api/v1/apps/{package}/res/{path}")
 
@@ -401,8 +445,8 @@ class LaMetricPrivateDevice:
         return posixpath.basename(script), source.decode("utf-8", "replace")
 
     async def invoke_action(
-        self, package: str, widget: str, action: str, params: Any = None
-    ) -> Any:
+        self, package: str, widget: str, action: str, params: JSONValue = None
+    ) -> JSONValue:
         """Run an action of an app instance (used by settings pages)."""
         return await self._request(
             hdrs.METH_PUT,
@@ -414,8 +458,7 @@ class LaMetricPrivateDevice:
 
     async def get_dmx(self) -> dict[str, Any]:
         """Return the sACN/DMX configuration (empty if never configured)."""
-        data = await self._request(hdrs.METH_GET, "/api/v1/dmx")
-        return data if isinstance(data, dict) else {}
+        return await self._get_dict("/api/v1/dmx")
 
     async def put_dmx(self, config: dict[str, Any]) -> None:
         """Write the complete sACN/DMX configuration."""
@@ -449,13 +492,11 @@ class LaMetricPrivateDevice:
 
     async def get_info(self) -> dict[str, Any]:
         """Device information (model, features, versions)."""
-        data = await self._request(hdrs.METH_GET, "/api/v1/info")
-        return data if isinstance(data, dict) else {}
+        return await self._get_dict("/api/v1/info")
 
     async def get_display(self) -> dict[str, Any]:
         """Display settings, including the text animation ("text")."""
-        data = await self._request(hdrs.METH_GET, "/api/v1/display")
-        return data if isinstance(data, dict) else {}
+        return await self._get_dict("/api/v1/display")
 
     async def get_text_animations(self) -> list[dict[str, Any]]:
         """Text animations the SKY offers ("Scroll", "Typewriter", ...)."""
@@ -479,8 +520,7 @@ class LaMetricPrivateDevice:
 
     async def get_screensaver(self) -> dict[str, Any]:
         """Sleep mode (screensaver): enabled, modes, times."""
-        data = await self._request(hdrs.METH_GET, "/api/v1/screensaver")
-        return data if isinstance(data, dict) else {}
+        return await self._get_dict("/api/v1/screensaver")
 
     async def set_screensaver(self, config: dict[str, Any]) -> None:
         """Write the whole sleep mode object (as the SKY's page does)."""
@@ -488,8 +528,7 @@ class LaMetricPrivateDevice:
 
     async def get_status(self) -> dict[str, Any]:
         """Device status: sharing, shape recognition, mode, name."""
-        data = await self._request(hdrs.METH_GET, "/api/v1/status")
-        return data if isinstance(data, dict) else {}
+        return await self._get_dict("/api/v1/status")
 
     async def set_device_shared(self, shared: bool) -> None:
         """Device sharing as in the LaMetric app: shared (public) or private."""
@@ -499,16 +538,16 @@ class LaMetricPrivateDevice:
             json={"access": "public" if shared else "private"},
         )
 
-    async def get_device_settings(self) -> list[dict[str, Any]]:
+    async def get_device_settings(self) -> list[DeviceSettingsPage]:
         """The device's settings page: what it offers, in sections.
 
         ``GET /api/v1/device/settings`` describes the page the LaMetric app
         and the web portal show; each option names the control ("class")
-        and its title. Returned flat: ``{"class", "title", "id", "section"}``.
+        and its title.
         """
         data = await self._request(hdrs.METH_GET, "/api/v1/device/settings")
         sections = data.get("settings_descriptor") if isinstance(data, dict) else None
-        pages: list[dict[str, Any]] = []
+        pages: list[DeviceSettingsPage] = []
 
         for section in sections if isinstance(sections, list) else []:
             if not isinstance(section, dict):
@@ -517,12 +556,12 @@ class LaMetricPrivateDevice:
             for option in section.get("options") or []:
                 if isinstance(option, dict) and option.get("class"):
                     pages.append(
-                        {
-                            "class": str(option["class"]),
-                            "title": str(option.get("title") or option["class"]),
-                            "id": option.get("id"),
-                            "section": section.get("title"),
-                        }
+                        DeviceSettingsPage(
+                            control=str(option["class"]),
+                            title=str(option.get("title") or option["class"]),
+                            id=option.get("id"),
+                            section=section.get("title"),
+                        )
                     )
 
         return pages
@@ -580,8 +619,7 @@ class LaMetricPrivateDevice:
 
     async def get_layout(self) -> dict[str, Any]:
         """Return the panel layout (shape, areas, sizes)."""
-        data = await self._request(hdrs.METH_GET, "/api/v1/layout")
-        return data if isinstance(data, dict) else {}
+        return await self._get_dict("/api/v1/layout")
 
     async def get_layout_panels(self) -> list[dict[str, Any]]:
         """Return the panels (uuid, address, type)."""

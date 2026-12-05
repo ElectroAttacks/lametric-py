@@ -237,10 +237,10 @@ physical button press on the device, instead of reusing the Device API v2 key:
 ```python
 async with LaMetricPrivateDevice(host="192.168.1.42") as device:
     challenge = await device.request_login()  # user presses the device button
-    while await device.login_state(challenge["uuid"]) == "in-progress":
+    while await device.login_state(challenge.uuid) == "in-progress":
         ...  # poll, e.g. with asyncio.sleep(1)
 
-    key, password = await device.finish_login(challenge["uuid"])
+    key, password = await device.finish_login(challenge.uuid)
     device.key, device.password = key, password
 ```
 
@@ -281,15 +281,19 @@ await device.get_screensaver()
 await device.set_screensaver({"enabled": True})
 await device.get_status()
 await device.set_device_shared(True)
-await device.get_device_settings()  # flattened list of available settings pages
+await device.get_device_settings()  # list[DeviceSettingsPage]
 await device.get_clock()
 await device.get_locale()
 await device.get_layout()
 ```
 
 See [`src/lametric/private_api.py`](https://github.com/ElectroAttacks/lametric-py/blob/main/src/lametric/private_api.py)
-for the full method list; most endpoints return loosely-typed `dict`/`list`
-objects rather than typed models, since their shape is not documented.
+for the full method list. Most endpoints return loosely-typed `dict`/`list`
+objects rather than typed models, since their shape is app-specific or not
+documented. `request_login()` and `get_device_settings()` return typed
+`LoginChallenge` / `DeviceSettingsPage` dataclasses instead, since those
+shapes are either stable (documented in this module) or constructed by the
+client itself.
 
 ## Errors
 

@@ -5,13 +5,16 @@ import gzip
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 
 from lametric import (
+    DeviceSettingsPage,
     LaMetricPrivateApiAuthError,
     LaMetricPrivateApiConnectionError,
     LaMetricPrivateApiError,
     LaMetricPrivateDevice,
+    LoginChallenge,
     coerce_like,
     merge_settings,
     resolve_script,
@@ -254,18 +257,18 @@ def test_get_device_settings_flattens_sections_and_options() -> None:
         pages = await device.get_device_settings()
 
         assert pages == [
-            {
-                "class": "brightness",
-                "title": "Brightness",
-                "id": None,
-                "section": "Display",
-            },
-            {
-                "class": "no-title-option",
-                "title": "no-title-option",
-                "id": None,
-                "section": "Display",
-            },
+            DeviceSettingsPage(
+                control="brightness",
+                title="Brightness",
+                id=None,
+                section="Display",
+            ),
+            DeviceSettingsPage(
+                control="no-title-option",
+                title="no-title-option",
+                id=None,
+                section="Display",
+            ),
         ]
 
     asyncio.run(run())
@@ -305,6 +308,51 @@ def test_get_settings_page_returns_none_on_404() -> None:
     asyncio.run(run())
 
 
+def test_get_settings_page_returns_script_name_and_source() -> None:
+    async def run() -> None:
+        index_html = (
+            '<script src="./static/js/vendor.js"></script>'
+            '<script src="./static/js/main.abc123.js"></script>'
+        )
+        script_source = "console.log('settings page')"
+
+        responses = iter(
+            [
+                MagicMock(status=200, content=MagicMock()),
+                MagicMock(status=200, content=MagicMock()),
+            ]
+        )
+
+        async def index_chunks() -> Any:
+            yield index_html.encode()
+
+        async def script_chunks() -> Any:
+            yield script_source.encode()
+
+        chunk_iters = iter([index_chunks(), script_chunks()])
+
+        class SequentialGetCtx:
+            async def __aenter__(self) -> MagicMock:
+                response = next(responses)
+                response.content.iter_chunked = MagicMock(
+                    return_value=next(chunk_iters)
+                )
+                return response
+
+            async def __aexit__(self, *_exc_info: object) -> bool:
+                return False
+
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = MagicMock()
+        device.session.get = MagicMock(return_value=SequentialGetCtx())
+
+        result = await device.get_settings_page("pkg")
+
+        assert result == ("main.abc123.js", script_source)
+
+    asyncio.run(run())
+
+
 # ---------------------------------------------------------------------------
 # Login flow
 # ---------------------------------------------------------------------------
@@ -322,7 +370,27 @@ def test_request_login_returns_challenge() -> None:
 
         challenge = await device.request_login()
 
-        assert challenge == {"uuid": "abc-123", "type": "button"}
+        assert challenge == LoginChallenge(uuid="abc-123", type="button")
+
+    asyncio.run(run())
+
+
+def test_request_login_url_encodes_group() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4")
+        device.session = _make_session(
+            _make_response(
+                200,
+                '{"challenge": {"uuid": "abc-123", "type": "button"}}',
+            )
+        )
+
+        await device.request_login(group="web admin&x=1")
+
+        _args, _kwargs = device.session.request.call_args
+        assert (
+            _args[1] == "http://1.2.3.4/api/v1/user/request?group=web%20admin%26x%3D1"
+        )
 
     asyncio.run(run())
 
@@ -334,6 +402,28 @@ def test_request_login_raises_on_malformed_response() -> None:
 
         with pytest.raises(LaMetricPrivateApiError, match="Unexpected login answer"):
             await device.request_login()
+
+    asyncio.run(run())
+
+
+def test_login_state_returns_state_field() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4")
+        device.session = _make_session(_make_response(200, '{"state": "resolved"}'))
+
+        assert await device.login_state("abc-123") == "resolved"
+
+    asyncio.run(run())
+
+
+def test_login_state_returns_empty_string_for_non_dict_response() -> None:
+    """Regression test: a plain-text/non-JSON body must not raise AttributeError."""
+
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4")
+        device.session = _make_session(_make_response(200, "not json"))
+
+        assert await device.login_state("abc-123") == ""
 
     asyncio.run(run())
 
@@ -364,7 +454,168 @@ def test_finish_login_raises_without_key() -> None:
 
 
 # ---------------------------------------------------------------------------
-# download() - size guard
+# Simple GET wrappers - each must hit its own, distinct endpoint path
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("method_name", "args", "expected_path"),
+    [
+        ("get_app", ("pkg",), "/api/v1/apps/pkg"),
+        ("get_widget_settings", ("pkg", "w1"), "/api/v1/apps/pkg/w1/settings"),
+        ("get_dmx", (), "/api/v1/dmx"),
+        ("get_info", (), "/api/v1/info"),
+        ("get_display", (), "/api/v1/display"),
+        ("get_screensaver", (), "/api/v1/screensaver"),
+        ("get_status", (), "/api/v1/status"),
+        ("get_layout", (), "/api/v1/layout"),
+        ("get_privacy", (), "/api/v1/privacy"),
+        ("get_autoupdate", (), "/api/v1/autoupdate"),
+        ("get_clock", (), "/api/v1/clock"),
+        ("get_locale", (), "/api/v1/i18n/locale"),
+    ],
+)
+def test_get_dict_methods_hit_their_own_endpoint(
+    method_name: str, args: tuple[str, ...], expected_path: str
+) -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(_make_response(200, '{"ok": true}'))
+
+        result = await getattr(device, method_name)(*args)
+
+        assert result == {"ok": True}
+        call_args, _kwargs = device.session.request.call_args
+        assert call_args[1] == f"http://1.2.3.4{expected_path}"
+
+    asyncio.run(run())
+
+
+def test_get_supported_locales_filters_and_stringifies() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(
+            _make_response(200, '{"supported": ["en", "de", 7]}')
+        )
+
+        result = await device.get_supported_locales("language")
+
+        assert result == ["en", "de", "7"]
+        call_args, _kwargs = device.session.request.call_args
+        assert call_args[1] == "http://1.2.3.4/api/v1/i18n/locales/language"
+
+    asyncio.run(run())
+
+
+def test_get_supported_locales_returns_empty_list_without_supported_key() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(_make_response(200, "{}"))
+
+        assert await device.get_supported_locales("region") == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("method_name", "args", "expected_method", "expected_path", "expected_json"),
+    [
+        ("put_dmx", ({"a": 1},), "PUT", "/api/v1/dmx", {"a": 1}),
+        (
+            "highlight_panel",
+            ("panel-uuid", "#FF0000"),
+            "POST",
+            "/api/v1/dmx/highlight",
+            {"uuid": "panel-uuid", "color": "#FF0000"},
+        ),
+        (
+            "set_screensaver",
+            ({"enabled": True},),
+            "PUT",
+            "/api/v1/screensaver",
+            {"enabled": True},
+        ),
+        (
+            "set_device_shared",
+            (True,),
+            "PUT",
+            "/api/v1/security",
+            {"access": "public"},
+        ),
+        (
+            "set_device_shared",
+            (False,),
+            "PUT",
+            "/api/v1/security",
+            {"access": "private"},
+        ),
+        (
+            "set_privacy",
+            ({"analytics": False},),
+            "PUT",
+            "/api/v1/privacy",
+            {"analytics": False},
+        ),
+        (
+            "set_autoupdate",
+            (True,),
+            "PUT",
+            "/api/v1/autoupdate",
+            {"enabled": True},
+        ),
+        (
+            "set_clock",
+            ({"timezone": "UTC"},),
+            "PUT",
+            "/api/v1/clock",
+            {"timezone": "UTC"},
+        ),
+        (
+            "set_locale",
+            ("en_US",),
+            "PUT",
+            "/api/v1/i18n/locale",
+            {"locale": "en_US"},
+        ),
+        (
+            "set_text_animation",
+            ("Scroll", 0.5),
+            "PUT",
+            "/api/v1/display/text",
+            {"scroll_type": "Scroll", "scroll_speed": 0.5},
+        ),
+        (
+            "set_text_animation",
+            ("Scroll", None),
+            "PUT",
+            "/api/v1/display/text",
+            {"scroll_type": "Scroll"},
+        ),
+    ],
+)
+def test_write_methods_send_expected_method_path_and_payload(
+    method_name: str,
+    args: tuple[Any, ...],
+    expected_method: str,
+    expected_path: str,
+    expected_json: dict[str, Any],
+) -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(_make_response(200, ""))
+
+        await getattr(device, method_name)(*args)
+
+        call_args, call_kwargs = device.session.request.call_args
+        assert call_args[0] == expected_method
+        assert call_args[1] == f"http://1.2.3.4{expected_path}"
+        assert call_kwargs["json"] == expected_json
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# download() - size guard and retries
 # ---------------------------------------------------------------------------
 
 
@@ -382,6 +633,42 @@ def test_download_raises_when_exceeding_max_bytes() -> None:
 
         with pytest.raises(LaMetricPrivateApiError, match="larger than"):
             await device.download("http://1.2.3.4/big", max_bytes=5)
+
+    asyncio.run(run())
+
+
+def test_download_retries_on_connection_error_then_succeeds() -> None:
+    async def run() -> None:
+        async def iter_chunks() -> Any:
+            yield b"ok"
+
+        response = MagicMock()
+        response.status = 200
+        response.content.iter_chunked = MagicMock(return_value=iter_chunks())
+
+        class FailThenSucceedCtx:
+            def __init__(self, raise_once: list[bool]) -> None:
+                self._raise_once = raise_once
+
+            async def __aenter__(self) -> MagicMock:
+                if self._raise_once.pop(0):
+                    raise aiohttp.ClientConnectionError("boom")
+                return response
+
+            async def __aexit__(self, *_exc_info: object) -> bool:
+                return False
+
+        raise_once = [True, False]
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = MagicMock()
+        device.session.get = MagicMock(
+            side_effect=lambda *a, **kw: FailThenSucceedCtx(raise_once)
+        )
+
+        body = await device.download("http://1.2.3.4/icon.png")
+
+        assert body == b"ok"
+        assert device.session.get.call_count == 2
 
     asyncio.run(run())
 
