@@ -197,6 +197,100 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## Private API Client (undocumented, `/api/v1`)
+
+> [!WARNING]
+> `LaMetricPrivateDevice` wraps the **undocumented** local web-admin API used
+> internally by the LaMetric mobile app and the device's own web portal
+> (plain HTTP, port 80). It is reverse-engineered, not covered by LaMetric's
+> official API reference, and response shapes may change across firmware
+> versions without notice. Prefer `LaMetricDevice` (Device API v2) whenever
+> an operation is available there.
+
+It exposes app/effect settings, DMX (SKY), and device settings that the
+documented Device API v2 does not cover. Authentication reuses the device
+API key as a cookie (`authorization=<key>:`), or a key/password pair
+obtained through the device's own pairing flow:
+
+```python
+import asyncio
+
+from lametric import LaMetricPrivateDevice
+
+
+async def main() -> None:
+    async with LaMetricPrivateDevice(
+        host="192.168.1.42", key="device-api-key"
+    ) as device:
+        info = await device.get_info()
+        print(info)
+
+
+asyncio.run(main())
+```
+
+### Pairing (obtaining a key/password without the device API key)
+
+Some operations (or older devices) require a web-admin login obtained via a
+physical button press on the device, instead of reusing the Device API v2 key:
+
+```python
+async with LaMetricPrivateDevice(host="192.168.1.42") as device:
+    challenge = await device.request_login()  # user presses the device button
+    while await device.login_state(challenge["uuid"]) == "in-progress":
+        ...  # poll, e.g. with asyncio.sleep(1)
+
+    key, password = await device.finish_login(challenge["uuid"])
+    device.key, device.password = key, password
+```
+
+### App / widget settings
+
+```python
+settings = await device.get_widget_settings(package="com.lametric.xxxx", widget="w1")
+
+# Re-reads current settings, merges the given (possibly dotted) keys while
+# preserving each value's existing JSON type, and writes the result back.
+await device.update_widget_settings(
+    package="com.lametric.xxxx",
+    widget="w1",
+    changes={"color.scheme": "blue", "speed": 7},
+)
+
+await device.clone_widget(package="com.lametric.xxxx", widget="w1")
+await device.delete_widget(package="com.lametric.xxxx", widget="w1")
+
+order = await device.get_app_order()
+await device.put_app_order(order)
+```
+
+### DMX (SKY)
+
+```python
+config = await device.get_dmx()
+await device.put_dmx(config)
+await device.highlight_panel(panel="panel-uuid", color="#FFFF00")
+```
+
+### Device settings, display, screensaver, locale, and more
+
+```python
+await device.get_info()
+await device.get_display()
+await device.get_screensaver()
+await device.set_screensaver({"enabled": True})
+await device.get_status()
+await device.set_device_shared(True)
+await device.get_device_settings()  # flattened list of available settings pages
+await device.get_clock()
+await device.get_locale()
+await device.get_layout()
+```
+
+See [`src/lametric/private_api.py`](https://github.com/ElectroAttacks/lametric-py/blob/main/src/lametric/private_api.py)
+for the full method list; most endpoints return loosely-typed `dict`/`list`
+objects rather than typed models, since their shape is not documented.
+
 ## Errors
 
 The clients raise a small hierarchy of custom exceptions:
@@ -205,3 +299,5 @@ The clients raise a small hierarchy of custom exceptions:
 - `LaMetricAuthenticationError` for invalid credentials or token issues
 - `LaMetricConnectionError` for timeouts, DNS issues, and transport failures
 - `LaMetricUnsupportedError` for unsupported operations
+- `LaMetricPrivateApiError` (and `LaMetricPrivateApiAuthError` /
+  `LaMetricPrivateApiConnectionError`) for errors from `LaMetricPrivateDevice`

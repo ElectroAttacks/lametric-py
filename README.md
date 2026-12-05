@@ -20,6 +20,8 @@ LaMetric Streaming Protocol (LMSP) used by LaMetric SKY devices.
 - Notification builders for text, goal, and chart frames
 - LMSP helpers for starting a stream and sending RGB888 UDP frames
 - Private API v1 push support for custom "Local Push" indicator widgets
+- Private API v1 client for app/effect settings, DMX, and web-admin-only
+  device settings not exposed by the documented Device API v2
 
 ## Requirements
 

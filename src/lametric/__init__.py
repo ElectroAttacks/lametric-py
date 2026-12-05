@@ -60,7 +60,17 @@ from .exceptions import (
     LaMetricApiError,
     LaMetricAuthenticationError,
     LaMetricConnectionError,
+    LaMetricPrivateApiAuthError,
+    LaMetricPrivateApiConnectionError,
+    LaMetricPrivateApiError,
     LaMetricUnsupportedError,
+)
+from .private_api import (
+    LaMetricPrivateDevice,
+    coerce_like,
+    merge_settings,
+    resolve_script,
+    settings_script,
 )
 
 try:
@@ -103,6 +113,10 @@ __all__ = [
     "LaMetricCloud",
     "LaMetricConnectionError",
     "LaMetricDevice",
+    "LaMetricPrivateApiAuthError",
+    "LaMetricPrivateApiConnectionError",
+    "LaMetricPrivateApiError",
+    "LaMetricPrivateDevice",
     "LaMetricUnsupportedError",
     "Notification",
     "NotificationData",
@@ -124,4 +138,8 @@ __all__ = [
     "WhenDarkScreensaverMode",
     "Widget",
     "__version__",
+    "coerce_like",
+    "merge_settings",
+    "resolve_script",
+    "settings_script",
 ]

@@ -1,0 +1,473 @@
+"""Tests for the undocumented LaMetric private API client (``/api/v1``)."""
+
+import asyncio
+import gzip
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from lametric import (
+    LaMetricPrivateApiAuthError,
+    LaMetricPrivateApiConnectionError,
+    LaMetricPrivateApiError,
+    LaMetricPrivateDevice,
+    coerce_like,
+    merge_settings,
+    resolve_script,
+    settings_script,
+)
+
+
+def _make_response(status: int, text: str) -> MagicMock:
+    response = MagicMock()
+    response.status = status
+    response.text = AsyncMock(return_value=text)
+    return response
+
+
+def _make_session(response: MagicMock) -> MagicMock:
+    session = MagicMock()
+    session.request = AsyncMock(return_value=response)
+    return session
+
+
+def _make_get_session(response: MagicMock) -> MagicMock:
+    """Build a session mock whose ``.get()`` behaves as an async context manager."""
+
+    class FakeCtx:
+        async def __aenter__(self) -> MagicMock:
+            return response
+
+        async def __aexit__(self, *_exc_info: object) -> bool:
+            return False
+
+    session = MagicMock()
+    session.get = MagicMock(return_value=FakeCtx())
+    return session
+
+
+# ---------------------------------------------------------------------------
+# _request() - auth headers and error mapping
+# ---------------------------------------------------------------------------
+
+
+def test_request_sends_auth_cookie_when_authorised() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="my-key", password="pw")
+        device.session = _make_session(_make_response(200, '{"ok": true}'))
+
+        result = await device._request("GET", "/api/v1/info")
+
+        assert result == {"ok": True}
+        _args, kwargs = device.session.request.call_args
+        assert kwargs["headers"]["Cookie"] == (
+            "no-auth-challenge=1; authorization=my-key:pw"
+        )
+
+    asyncio.run(run())
+
+
+def test_request_without_authorised_flag_skips_cookie() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4")
+        device.session = _make_session(_make_response(200, "{}"))
+
+        await device._request("POST", "/api/v1/user/request", authorised=False)
+
+        _args, kwargs = device.session.request.call_args
+        assert "Cookie" not in kwargs["headers"]
+
+    asyncio.run(run())
+
+
+def test_request_raises_auth_error_without_configured_key() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4")
+
+        with pytest.raises(LaMetricPrivateApiAuthError):
+            await device._request("GET", "/api/v1/info")
+
+    asyncio.run(run())
+
+
+def test_request_raises_auth_error_on_401() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(_make_response(401, ""))
+
+        with pytest.raises(LaMetricPrivateApiAuthError) as excinfo:
+            await device._request("GET", "/api/v1/info")
+
+        assert excinfo.value.status == 401
+
+    asyncio.run(run())
+
+
+def test_request_raises_generic_error_on_other_4xx() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(_make_response(404, "not found"))
+
+        with pytest.raises(LaMetricPrivateApiError) as excinfo:
+            await device._request("GET", "/api/v1/apps/missing")
+
+        assert excinfo.value.status == 404
+
+    asyncio.run(run())
+
+
+def test_request_returns_none_for_empty_body() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(_make_response(200, "   "))
+
+        assert await device._request("GET", "/api/v1/info") is None
+
+    asyncio.run(run())
+
+
+def test_request_returns_raw_text_for_non_json_body() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(_make_response(200, "plain text"))
+
+        assert await device._request("GET", "/api/v1/info") == "plain text"
+
+    asyncio.run(run())
+
+
+def test_request_raises_connection_error_on_timeout() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k", request_timeout=0.01)
+
+        async def _slow(*_args: Any, **_kwargs: Any) -> MagicMock:
+            await asyncio.sleep(1)
+            return _make_response(200, "{}")
+
+        device.session = MagicMock()
+        device.session.request = AsyncMock(side_effect=_slow)
+
+        with pytest.raises(LaMetricPrivateApiConnectionError):
+            await device._request("GET", "/api/v1/info")
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Apps - settings read/write
+# ---------------------------------------------------------------------------
+
+
+def test_get_widget_settings_returns_empty_dict_for_non_dict_response() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(_make_response(200, "null"))
+
+        assert await device.get_widget_settings("pkg", "w1") == {}
+
+    asyncio.run(run())
+
+
+def test_put_widget_settings_rejects_empty_settings() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+
+        with pytest.raises(LaMetricPrivateApiError, match="empty"):
+            await device.put_widget_settings("pkg", "w1", {})
+
+    asyncio.run(run())
+
+
+def test_update_widget_settings_merges_and_writes_back() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        responses = iter(
+            [
+                _make_response(200, '{"color": {"scheme": "red"}, "speed": "5"}'),
+                _make_response(200, "{}"),
+            ]
+        )
+        device.session = MagicMock()
+        device.session.request = AsyncMock(side_effect=lambda *a, **kw: next(responses))
+
+        written = await device.update_widget_settings(
+            "pkg", "w1", {"color.scheme": "blue", "speed": 7}
+        )
+
+        assert written == {"color": {"scheme": "blue"}, "speed": "7"}
+
+    asyncio.run(run())
+
+
+def test_get_apps_status_returns_list_as_is() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(
+            _make_response(200, '[{"package": "a"}, {"package": "b"}]')
+        )
+
+        assert await device.get_apps_status() == [
+            {"package": "a"},
+            {"package": "b"},
+        ]
+
+    asyncio.run(run())
+
+
+def test_get_device_icons_filters_non_dict_items() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(
+            _make_response(200, '[{"id": 1}, "not-a-dict", {"id": 2}]')
+        )
+
+        assert await device.get_device_icons() == [{"id": 1}, {"id": 2}]
+
+    asyncio.run(run())
+
+
+def test_get_device_settings_flattens_sections_and_options() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(
+            _make_response(
+                200,
+                """
+                {
+                    "settings_descriptor": [
+                        {
+                            "title": "Display",
+                            "options": [
+                                {"class": "brightness", "title": "Brightness"},
+                                {"class": "no-title-option"},
+                                {"ignored": "missing class"}
+                            ]
+                        },
+                        "not-a-section"
+                    ]
+                }
+                """,
+            )
+        )
+
+        pages = await device.get_device_settings()
+
+        assert pages == [
+            {
+                "class": "brightness",
+                "title": "Brightness",
+                "id": None,
+                "section": "Display",
+            },
+            {
+                "class": "no-title-option",
+                "title": "no-title-option",
+                "id": None,
+                "section": "Display",
+            },
+        ]
+
+    asyncio.run(run())
+
+
+def test_update_widget_settings_raises_when_nothing_to_merge_into() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(_make_response(200, "null"))
+
+        with pytest.raises(LaMetricPrivateApiError, match="No settings found"):
+            await device.update_widget_settings("pkg", "w1", {"speed": 1})
+
+    asyncio.run(run())
+
+
+def test_put_app_order_rejects_empty_order() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+
+        with pytest.raises(LaMetricPrivateApiError, match="empty"):
+            await device.put_app_order([])
+
+    asyncio.run(run())
+
+
+def test_get_settings_page_returns_none_on_404() -> None:
+    async def run() -> None:
+        response = MagicMock()
+        response.status = 404
+
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_get_session(response)
+
+        assert await device.get_settings_page("pkg") is None
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Login flow
+# ---------------------------------------------------------------------------
+
+
+def test_request_login_returns_challenge() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4")
+        device.session = _make_session(
+            _make_response(
+                200,
+                '{"challenge": {"uuid": "abc-123", "type": "button"}}',
+            )
+        )
+
+        challenge = await device.request_login()
+
+        assert challenge == {"uuid": "abc-123", "type": "button"}
+
+    asyncio.run(run())
+
+
+def test_request_login_raises_on_malformed_response() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4")
+        device.session = _make_session(_make_response(200, "{}"))
+
+        with pytest.raises(LaMetricPrivateApiError, match="Unexpected login answer"):
+            await device.request_login()
+
+    asyncio.run(run())
+
+
+def test_finish_login_returns_key_and_password() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4")
+        device.session = _make_session(
+            _make_response(200, '{"user": {"key": "new-key", "password": "new-pw"}}')
+        )
+
+        key, password = await device.finish_login("abc-123")
+
+        assert (key, password) == ("new-key", "new-pw")
+
+    asyncio.run(run())
+
+
+def test_finish_login_raises_without_key() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4")
+        device.session = _make_session(_make_response(200, '{"user": {}}'))
+
+        with pytest.raises(LaMetricPrivateApiError, match="no login"):
+            await device.finish_login("abc-123")
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# download() - size guard
+# ---------------------------------------------------------------------------
+
+
+def test_download_raises_when_exceeding_max_bytes() -> None:
+    async def run() -> None:
+        async def iter_chunks() -> Any:
+            yield b"x" * 10
+
+        response = MagicMock()
+        response.status = 200
+        response.content.iter_chunked = MagicMock(return_value=iter_chunks())
+
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_get_session(response)
+
+        with pytest.raises(LaMetricPrivateApiError, match="larger than"):
+            await device.download("http://1.2.3.4/big", max_bytes=5)
+
+    asyncio.run(run())
+
+
+def test_get_raw_decompresses_gzip_without_content_encoding_header() -> None:
+    async def run() -> None:
+        compressed = gzip.compress(b"console.log('hi')")
+
+        async def iter_chunks() -> Any:
+            yield compressed
+
+        response = MagicMock()
+        response.status = 200
+        response.content.iter_chunked = MagicMock(return_value=iter_chunks())
+
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_get_session(response)
+
+        body = await device.get_raw("/api/v1/apps/pkg/res/main.js")
+
+        assert body == b"console.log('hi')"
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Module-level helper functions
+# ---------------------------------------------------------------------------
+
+
+def test_coerce_like_matches_existing_bool_type() -> None:
+    assert coerce_like(True, "false") is False
+    assert coerce_like(False, "yes") is True
+
+
+def test_coerce_like_matches_existing_numeric_string_type() -> None:
+    assert coerce_like("71", 42) == "42"
+    assert coerce_like("71", 3.0) == "3"
+    assert coerce_like("71", True) == "1"
+
+
+def test_coerce_like_matches_existing_int_and_float_types() -> None:
+    assert coerce_like(1, "2") == 2
+    assert coerce_like(1.0, "2.5") == 2.5
+
+
+def test_coerce_like_passes_through_unknown_types() -> None:
+    assert coerce_like(None, "value") == "value"
+
+
+def test_merge_settings_applies_dotted_path_and_keeps_type() -> None:
+    current = {"color": {"scheme": "red"}, "speed": "5"}
+
+    merged = merge_settings(current, {"color.scheme": "blue", "speed": 9})
+
+    assert merged == {"color": {"scheme": "blue"}, "speed": "9"}
+    # The original object must not be mutated.
+    assert current == {"color": {"scheme": "red"}, "speed": "5"}
+
+
+def test_merge_settings_creates_missing_intermediate_objects() -> None:
+    merged = merge_settings({}, {"a.b.c": 1})
+
+    assert merged == {"a": {"b": {"c": 1}}}
+
+
+def test_settings_script_prefers_main_script() -> None:
+    html = (
+        '<script src="./static/js/vendor.a1b2.js"></script>'
+        '<script src="./static/js/main.c3d4.js"></script>'
+    )
+
+    assert settings_script(html) == "./static/js/main.c3d4.js"
+
+
+def test_settings_script_returns_none_without_scripts() -> None:
+    assert settings_script("<html></html>") is None
+
+
+def test_resolve_script_handles_relative_and_absolute_paths() -> None:
+    assert (
+        resolve_script(
+            "/api/v1/apps/pkg/res/assets/web_settings", "./static/js/main.js"
+        )
+        == "/api/v1/apps/pkg/res/assets/web_settings/static/js/main.js"
+    )
+    assert resolve_script("/api/v1/apps/pkg/res", "/other/path/main.js") == (
+        "/other/path/main.js"
+    )
