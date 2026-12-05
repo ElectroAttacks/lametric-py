@@ -35,6 +35,7 @@ def test_start_stream_returns_session_id_from_response_mapping() -> None:
                 uri: str,
                 method: str = "GET",
                 data: dict[str, Any] | None = None,
+                access_token: str | None = None,
             ) -> Any:
                 if uri == "/api/v2/device/stream":
                     return {

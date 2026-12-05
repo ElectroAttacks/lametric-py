@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 from logging import Logger
 from typing import Any, Self, cast
@@ -18,7 +19,7 @@ from yarl import URL
 from .const import BrightnessMode, CanvasRenderMode
 from .device_apps import App
 from .device_configs import ScreensaverConfig, StreamConfig
-from .device_notifications import Notification
+from .device_notifications import GoalFrame, Notification, SimpleFrame, SpikeChartFrame
 from .device_states import DeviceState, StreamState
 from .exceptions import (
     LaMetricApiError,
@@ -45,13 +46,22 @@ class LaMetricDevice:
         backoff.expo, LaMetricConnectionError, max_tries=3, logger=logger
     )
     async def _handle_api_request(
-        self, uri: str, method: str = hdrs.METH_GET, data: dict[str, Any] | None = None
+        self,
+        uri: str,
+        method: str = hdrs.METH_GET,
+        data: dict[str, Any] | None = None,
+        access_token: str | None = None,
     ) -> Any:
         """Execute an authenticated HTTPS request and return the parsed JSON body.
 
         Retries up to three times on connection errors using exponential backoff.
         Raises ``LaMetricAuthenticationError`` on 401/403, ``LaMetricApiError``
         on other HTTP errors, and ``LaMetricConnectionError`` on network failures.
+
+        By default, requests are authenticated with the device API key via
+        HTTP Basic Auth (used by the documented Device API v2). Passing
+        ``access_token`` switches to the ``X-Access-Token`` header instead,
+        as required by the undocumented Private API v1 local push endpoint.
         """
 
         if self.session is None:
@@ -60,13 +70,20 @@ class LaMetricDevice:
 
         url = URL.build(scheme="https", host=self.host, port=4343, path=uri)
 
+        headers = {"Accept": "application/json"}
+        auth: BasicAuth | None = BasicAuth("dev", self.api_key)
+
+        if access_token is not None:
+            auth = None
+            headers["X-Access-Token"] = access_token
+
         try:
             async with asyncio.timeout(self.request_timeout):
                 response = await self.session.request(
                     method,
                     url,
-                    auth=BasicAuth("dev", self.api_key),
-                    headers={"Accept": "application/json"},
+                    auth=auth,
+                    headers=headers,
                     json=data,
                     raise_for_status=True,
                     ssl=False,
@@ -257,6 +274,37 @@ class LaMetricDevice:
             uri=f"/api/v2/device/apps/{app_id}/widgets/{widget_id}/actions",
             method=hdrs.METH_POST,
             data=data,
+        )
+
+    async def push_widget_content(
+        self,
+        app_id: str,
+        widget_id: str,
+        access_token: str,
+        frames: Sequence[SimpleFrame | GoalFrame | SpikeChartFrame],
+    ) -> None:
+        """Push frame content to a "Local Push" custom indicator widget.
+
+        Uses the undocumented LaMetric Private API v1
+        (``/api/v1/dev/widget/update``) instead of the documented Device API
+        v2. This only works for custom apps created at
+        https://developer.lametric.com with the "Communication type" set to
+        "Local Push", and is authenticated with the per-app access token
+        shown on that app's details page - not the device API key.
+
+        Args:
+            app_id: Package name of the custom app (e.g. ``com.lametric.xxxx``).
+            widget_id: Widget (app instance) ID to update.
+            access_token: Per-app access token from the LaMetric Developer
+                Portal, sent as the ``X-Access-Token`` header.
+            frames: One or more frames to display, replacing the widget's
+                current content.
+        """
+        await self._handle_api_request(
+            uri=f"/api/v1/dev/widget/update/{app_id}/{widget_id}",
+            method=hdrs.METH_POST,
+            data={"frames": [frame.to_dict() for frame in frames]},
+            access_token=access_token,
         )
 
     async def send_notification(self, notification: Notification) -> str:
