@@ -274,6 +274,45 @@ def test_get_device_settings_flattens_sections_and_options() -> None:
     asyncio.run(run())
 
 
+def test_get_device_settings_stringifies_numeric_id() -> None:
+    """Regression test: the device may send "id" as a JSON number, but
+    DeviceSettingsPage.id is typed str | None."""
+
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
+        device.session = _make_session(
+            _make_response(
+                200,
+                """
+                {
+                    "settings_descriptor": [
+                        {
+                            "title": "Display",
+                            "options": [
+                                {"class": "brightness", "title": "Brightness", "id": 42}
+                            ]
+                        }
+                    ]
+                }
+                """,
+            )
+        )
+
+        pages = await device.get_device_settings()
+
+        assert pages == [
+            DeviceSettingsPage(
+                control="brightness",
+                title="Brightness",
+                id="42",
+                section="Display",
+            ),
+        ]
+        assert isinstance(pages[0].id, str)
+
+    asyncio.run(run())
+
+
 def test_update_widget_settings_raises_when_nothing_to_merge_into() -> None:
     async def run() -> None:
         device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
@@ -281,16 +320,6 @@ def test_update_widget_settings_raises_when_nothing_to_merge_into() -> None:
 
         with pytest.raises(LaMetricPrivateApiError, match="No settings found"):
             await device.update_widget_settings("pkg", "w1", {"speed": 1})
-
-    asyncio.run(run())
-
-
-def test_put_app_order_rejects_empty_order() -> None:
-    async def run() -> None:
-        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
-
-        with pytest.raises(LaMetricPrivateApiError, match="empty"):
-            await device.put_app_order([])
 
     asyncio.run(run())
 
@@ -402,6 +431,61 @@ def test_request_login_raises_on_malformed_response() -> None:
 
         with pytest.raises(LaMetricPrivateApiError, match="Unexpected login answer"):
             await device.request_login()
+
+    asyncio.run(run())
+
+
+def test_request_login_returns_color_pick_challenge() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4")
+        device.session = _make_session(
+            _make_response(
+                200,
+                '{"challenge": {"uuid": "abc-123", "type": "pick_color",'
+                ' "duration": 60, "state": "in-progress",'
+                ' "options": {"colors": ["ff0000", "00ff00", "0000ff"]}}}',
+            )
+        )
+
+        challenge = await device.request_login()
+
+        assert challenge == LoginChallenge(
+            uuid="abc-123",
+            type="pick_color",
+            duration=60,
+            state="in-progress",
+            colors=["ff0000", "00ff00", "0000ff"],
+        )
+
+    asyncio.run(run())
+
+
+def test_answer_login_color_puts_color_to_challenge() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4")
+        device.session = _make_session(_make_response(200, "{}"))
+
+        await device.answer_login_color("abc-123", "ff0000")
+
+        call_args, kwargs = device.session.request.call_args
+        assert call_args[0] == "PUT"
+        assert call_args[1] == "http://1.2.3.4/api/v1/user/challenge/abc-123"
+        assert kwargs["json"] == {"color": "ff0000"}
+
+    asyncio.run(run())
+
+
+def test_answer_login_password_puts_password_to_challenge() -> None:
+    async def run() -> None:
+        device = LaMetricPrivateDevice(host="1.2.3.4")
+        device.session = _make_session(_make_response(200, "{}"))
+
+        await device.answer_login_password("abc-123", "secret")
+
+        call_args, kwargs = device.session.request.call_args
+        assert call_args[0] == "PUT"
+        assert call_args[1] == "http://1.2.3.4/api/v1/user/challenge/abc-123"
+        assert kwargs["json"] == {"password": "secret"}
 
     asyncio.run(run())
 

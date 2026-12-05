@@ -127,6 +127,9 @@ class LoginChallenge(DataClassORJSONMixin):
     type: str
     duration: int | None = None
     state: str | None = None
+    # Hex colors (without "#") offered by a color-pick challenge: the device
+    # shows one of them, the user answers with ``answer_login_color()``.
+    colors: list[str] | None = None
 
     class Config(BaseConfig):
         omit_none = True
@@ -301,10 +304,11 @@ class LaMetricPrivateDevice:
     # Login as the web portal ------------------------------------------
 
     async def request_login(self, group: str = "web_admin") -> LoginChallenge:
-        """Start the web portal's login: the SKY asks for a button press.
+        """Start the web portal's login: the SKY asks to confirm the challenge.
 
-        Returns the challenge: ``uuid``, ``type`` ("button" or "password"),
-        ``duration`` (seconds) and its state.
+        Returns the challenge: ``uuid``, ``type`` (a button press, the device
+        password, or a color pick), ``duration`` (seconds), its state, and for
+        a color pick the ``colors`` the device offers (it shows one of them).
         """
         data = await self._request(
             hdrs.METH_POST,
@@ -315,6 +319,13 @@ class LaMetricPrivateDevice:
 
         if not isinstance(challenge, dict) or not challenge.get("uuid"):
             raise LaMetricPrivateApiError(f"Unexpected login answer: {data}")
+
+        # The device nests the offered colors in "options.colors"; flatten
+        # them onto the challenge so LoginChallenge.colors stays a flat list.
+        challenge = dict(challenge)
+        options = challenge.pop("options", None)
+        if isinstance(options, dict) and isinstance(options.get("colors"), list):
+            challenge["colors"] = options["colors"]
 
         return LoginChallenge.from_dict(challenge)
 
@@ -327,7 +338,7 @@ class LaMetricPrivateDevice:
         return str(state.get("state") or state.get("status") or "")
 
     async def answer_login(self, uuid: str, answer: dict[str, Any]) -> None:
-        """Answer a login that asks for the device password."""
+        """Answer a login challenge, e.g. ``{"password": ...}``."""
         await self._request(
             hdrs.METH_PUT,
             f"/api/v1/user/challenge/{uuid}",
@@ -335,8 +346,19 @@ class LaMetricPrivateDevice:
             authorised=False,
         )
 
+    async def answer_login_password(self, uuid: str, password: str) -> None:
+        """Answer a login that asks for the device password."""
+        await self.answer_login(uuid, {"password": password})
+
+    async def answer_login_color(self, uuid: str, color: str) -> None:
+        """Answer a color-pick login with the color the device shows.
+
+        ``color`` is one of the challenge's ``colors`` (hex, without "#").
+        """
+        await self.answer_login(uuid, {"color": color})
+
     async def finish_login(self, uuid: str) -> tuple[str, str]:
-        """Key and password of the new login (after the button press)."""
+        """Key and password of the new login (after the challenge resolved)."""
         data = await self._request(
             hdrs.METH_POST,
             "/api/v1/user/request/exchange",
@@ -395,25 +417,9 @@ class LaMetricPrivateDevice:
         await self.put_widget_settings(package, widget, merged)
         return merged
 
-    async def clone_widget(self, package: str, widget: str) -> None:
-        """Create a copy of an app instance (as the web admin does)."""
-        await self._request(hdrs.METH_GET, f"/api/v1/apps/{package}/{widget}/clone")
-
     async def delete_widget(self, package: str, widget: str) -> None:
         """Delete an app instance."""
         await self._request(hdrs.METH_DELETE, f"/api/v1/apps/{package}/{widget}")
-
-    async def get_app_order(self) -> list[str]:
-        """Return all widget ids in display order (Auto mode cycles in it)."""
-        data = await self._request(hdrs.METH_GET, "/api/v1/apps/order")
-        return [str(widget_id) for widget_id in data] if isinstance(data, list) else []
-
-    async def put_app_order(self, order: list[str]) -> None:
-        """Write the complete display order (the web admin POSTs the list)."""
-        if not order:
-            raise LaMetricPrivateApiError("Refusing to write an empty app order")
-
-        await self._request(hdrs.METH_POST, "/api/v1/apps/order", json=order)
 
     async def get_app_resource(self, package: str, path: str) -> JSONValue:
         """Return a JSON resource bundled with an app (e.g. a pattern list)."""
@@ -443,16 +449,6 @@ class LaMetricPrivateDevice:
         script = resolve_script(base, src)
         source = await self.get_raw(script)
         return posixpath.basename(script), source.decode("utf-8", "replace")
-
-    async def invoke_action(
-        self, package: str, widget: str, action: str, params: JSONValue = None
-    ) -> JSONValue:
-        """Run an action of an app instance (used by settings pages)."""
-        return await self._request(
-            hdrs.METH_PUT,
-            f"/api/v1/apps/{package}/{widget}/invoke_action?timeout=5000",
-            json={"action_id": action, "params": params},
-        )
 
     # Device / DMX ---------------------------------------------------------
 
@@ -555,11 +551,13 @@ class LaMetricPrivateDevice:
 
             for option in section.get("options") or []:
                 if isinstance(option, dict) and option.get("class"):
+                    raw_id = option.get("id")
                     pages.append(
                         DeviceSettingsPage(
                             control=str(option["class"]),
                             title=str(option.get("title") or option["class"]),
-                            id=option.get("id"),
+                            # the device sends this as text or as a number
+                            id=str(raw_id) if raw_id is not None else None,
                             section=section.get("title"),
                         )
                     )
