@@ -17,6 +17,10 @@ class LaMetricUnsupportedError(LaMetricApiError):
     """Raised when an operation is not supported by the target device or API."""
 
 
+class LaMetricNotFoundError(LaMetricUnsupportedError):
+    """Requested resource does not exist."""
+
+
 class LaMetricPrivateApiError(LaMetricApiError):
     """Raised for errors from the undocumented local private API (``/api/v1``)."""
 

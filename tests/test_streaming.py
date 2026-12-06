@@ -1,63 +1,116 @@
+"""Tests for LMSP streaming."""
+
+from __future__ import annotations
+
 import asyncio
 import struct
 from collections.abc import Callable
-from types import SimpleNamespace
 from typing import Any
 
-from awesomeversion import AwesomeVersion
+import pytest
 from pytest import MonkeyPatch
 
-from lametric import (
-    Canvas,
-    CanvasArea,
-    CanvasFillType,
-    CanvasPostProcess,
-    CanvasPostProcessType,
-    CanvasRenderMode,
-    CanvasSize,
-    LaMetricDevice,
-    StreamConfig,
-    StreamState,
-)
+from lametric.const import CanvasFillType, CanvasPostProcessType, CanvasRenderMode
+from lametric.device import LaMetricDevice
+from lametric.device_configs import CanvasPostProcess, StreamConfig
+from lametric.exceptions import LaMetricApiError
+
+SESSION_ID = "a2891aa891ab4f8e8a1a16eb319b00f3"
+HOST = "192.168.1.42"
+PORT = 9999
 
 
-def test_start_stream_returns_session_id_from_response_mapping() -> None:
+class FakeTransport(asyncio.DatagramTransport):
+    """Records sent datagrams instead of touching the network."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: list[bytes] = []
+        self.closed = False
+
+    def sendto(self, data: bytes | bytearray | memoryview, addr: Any = None) -> None:
+        self.sent.append(bytes(data))
+
+    def is_closing(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeApiDevice(LaMetricDevice):
+    """Device whose HTTP API is replaced by canned responses."""
+
+    async def _handle_api_request(
+        self,
+        uri: str,
+        method: str = "GET",
+        data: dict[str, Any] | None = None,
+    ) -> Any:
+        if uri == "/api/v2/device/stream":
+            return {
+                "protocol": "lmsp",
+                "version": "1.0",
+                "port": PORT,
+                "status": "receiving",
+                "canvas": {
+                    "pixel": {"size": {"width": 2, "height": 1}},
+                    "triangle": {"size": {"width": 4, "height": 2}},
+                },
+            }
+
+        assert uri == "/api/v2/device/stream/start"
+        assert method == "PUT"
+        assert data is not None
+        assert data["fill_type"] == "scale"
+        return {"success": {"data": {"session_id": SESSION_ID}}}
+
+
+def _install_fake_endpoint(
+    monkeypatch: MonkeyPatch,
+) -> tuple[FakeTransport, list[tuple[str, int]]]:
+    """Replace the loop's UDP endpoint factory. Call inside a running loop."""
+    transport = FakeTransport()
+    remote_addrs: list[tuple[str, int]] = []
+
+    async def fake_create_datagram_endpoint(
+        factory: Callable[[], Any], *, remote_addr: tuple[str, int]
+    ) -> tuple[FakeTransport, Any]:
+        remote_addrs.append(remote_addr)
+        return transport, factory()
+
+    monkeypatch.setattr(
+        asyncio.get_running_loop(),
+        "create_datagram_endpoint",
+        fake_create_datagram_endpoint,
+    )
+
+    return transport, remote_addrs
+
+
+def _config() -> StreamConfig:
+    return StreamConfig(
+        fill_type=CanvasFillType.SCALE,
+        render_mode=CanvasRenderMode.PIXEL,
+        post_process=CanvasPostProcess(type=CanvasPostProcessType.NONE),
+    )
+
+
+def test_start_stream_returns_session_id_from_response_mapping(
+    monkeypatch: MonkeyPatch,
+) -> None:
     async def run() -> None:
-        config = StreamConfig(
-            fill_type=CanvasFillType.SCALE,
-            render_mode=CanvasRenderMode.PIXEL,
-            post_process=CanvasPostProcess(type=CanvasPostProcessType.NONE),
-        )
+        transport, remote_addrs = _install_fake_endpoint(monkeypatch)
+        device = FakeApiDevice(host=HOST, api_key="key")
 
-        class TestDevice(LaMetricDevice):
-            async def _handle_api_request(
-                self,
-                uri: str,
-                method: str = "GET",
-                data: dict[str, Any] | None = None,
-            ) -> Any:
-                if uri == "/api/v2/device/stream":
-                    return {
-                        "protocol": "lmsp",
-                        "version": "1.0",
-                        "port": 9999,
-                        "status": "receiving",
-                        "canvas": {
-                            "pixel": {"size": {"width": 8, "height": 8}},
-                            "triangle": {"size": {"width": 8, "height": 8}},
-                        },
-                    }
-                assert uri == "/api/v2/device/stream/start"
-                assert method == "PUT"
-                assert data is not None
-                assert data["fill_type"] == "scale"
-                return {"success": {"data": {"session_id": "abc123"}}}
+        session_id = await device.start_stream(_config())
 
-        device = TestDevice(host="192.168.1.42", api_key="key")
+        assert session_id == SESSION_ID
+        assert remote_addrs == [(HOST, PORT)]
 
-        session_id = await device.start_stream(config)
+        await device.close()
 
-        assert session_id == "abc123"
+        assert transport.closed
 
     asyncio.run(run())
 
@@ -65,73 +118,56 @@ def test_start_stream_returns_session_id_from_response_mapping() -> None:
 def test_send_stream_data_builds_lmsp_packet_from_stream_state(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    sent_packets: list[tuple[bytes, tuple[str, int]]] = []
-
-    class FakeSocket:
-        def sendto(self, packet: bytes, address: tuple[str, int]) -> int:
-            sent_packets.append((packet, address))
-            return len(packet)
-
-        def close(self) -> None:
-            return None
-
-    class FakeLoop:
-        async def run_in_executor(
-            self,
-            _executor: object | None,
-            func: Callable[..., int],
-            *args: object,
-        ) -> int:
-            return func(*args)
-
-    async def fake_stream_state() -> StreamState:
-        return StreamState(
-            protocol="lmsp",
-            version=AwesomeVersion("1.0"),
-            port=9999,
-            status="receiving",
-            canvas=Canvas(
-                pixel=CanvasArea(size=CanvasSize(width=2, height=1)),
-                triangle=CanvasArea(size=CanvasSize(width=4, height=2)),
-            ),
-        )
-
-    def fake_socket_factory(*_args: object, **_kwargs: object) -> FakeSocket:
-        return FakeSocket()
-
-    monkeypatch.setattr(
-        "lametric.device.socket",
-        SimpleNamespace(
-            AF_INET=object(),
-            SOCK_DGRAM=object(),
-            socket=fake_socket_factory,
-        ),
-    )
-    monkeypatch.setattr("lametric.device.asyncio.get_running_loop", lambda: FakeLoop())
-    monkeypatch.setattr(
-        LaMetricDevice, "stream_state", property(lambda _self: fake_stream_state())
-    )
-
     async def run() -> None:
-        device = LaMetricDevice(host="192.168.1.42", api_key="key")
-        await device.send_stream_data(
-            "a2891aa891ab4f8e8a1a16eb319b00f3",
-            bytes([1, 2, 3, 4, 5, 6]),
+        transport, _ = _install_fake_endpoint(monkeypatch)
+        device = FakeApiDevice(host=HOST, api_key="key")
+        await device.start_stream(_config())
+
+        pixels = bytes([1, 2, 3, 4, 5, 6])
+        await device.send_stream_data(SESSION_ID, pixels)
+
+        expected_header = struct.pack(
+            "<4sH16sBBBBHHHHH",
+            b"lmsp",
+            1,
+            bytes.fromhex(SESSION_ID),
+            0x00,
+            0x00,
+            1,
+            0x00,
+            0,
+            0,
+            2,
+            1,
+            len(pixels),
         )
+
+        assert transport.sent == [expected_header + pixels]
 
     asyncio.run(run())
 
-    assert len(sent_packets) == 1
 
-    packet, address = sent_packets[0]
-    header = packet[:36]
-    payload = packet[36:]
-    unpacked = struct.unpack("<4sH16sBBBBHHHHH", header)
+def test_send_stream_data_requires_active_stream() -> None:
+    async def run() -> None:
+        device = FakeApiDevice(host=HOST, api_key="key")
 
-    assert address == ("192.168.1.42", 9999)
-    assert unpacked[0] == b"lmsp"
-    assert unpacked[1] == 1
-    assert unpacked[3:7] == (0, 0, 1, 0)
-    assert unpacked[7:11] == (0, 0, 2, 1)
-    assert unpacked[11] == 6
-    assert payload == bytes([1, 2, 3, 4, 5, 6])
+        with pytest.raises(LaMetricApiError):
+            await device.send_stream_data(SESSION_ID, bytes(6))
+
+    asyncio.run(run())
+
+
+def test_send_stream_data_rejects_wrong_frame_size(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        transport, _ = _install_fake_endpoint(monkeypatch)
+        device = FakeApiDevice(host=HOST, api_key="key")
+        await device.start_stream(_config())
+
+        with pytest.raises(ValueError, match="6 bytes"):
+            await device.send_stream_data(SESSION_ID, bytes(5))
+
+        assert transport.sent == []
+
+    asyncio.run(run())
