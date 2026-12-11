@@ -12,7 +12,6 @@ from typing import Any, Self, cast
 from urllib.parse import quote
 
 import aiohttp
-import backoff
 from aiohttp import hdrs
 from aiohttp.helpers import BasicAuth
 from yarl import URL
@@ -131,31 +130,13 @@ class LaMetricDevice:
     ) -> Any:
         """Execute an authenticated HTTPS request and return the parsed JSON body.
 
-        Connection errors are retried (up to three tries, exponential backoff)
-        for GET requests only. PUT, POST and DELETE are never retried
-        automatically, since a timed-out request may already have been executed
-        by the device (e.g. a duplicate notification).
+        Requests are never retried; that is up to the caller.
 
         Raises ``LaMetricAuthenticationError`` on 401/403,
         ``LaMetricNotFoundError`` on 404, ``LaMetricUnsupportedError`` on 405,
         ``LaMetricApiError`` on other HTTP errors and
         ``LaMetricConnectionError`` on network failures.
         """
-        if method == hdrs.METH_GET:
-            return await self._request_with_retry(uri, method, data)
-
-        return await self._request(uri, method, data)
-
-    @backoff.on_exception(
-        backoff.expo, LaMetricConnectionError, max_tries=3, logger=_LOGGER
-    )
-    async def _request_with_retry(
-        self, uri: str, method: str, data: dict[str, Any] | None
-    ) -> Any:
-        return await self._request(uri, method, data)
-
-    async def _request(self, uri: str, method: str, data: dict[str, Any] | None) -> Any:
-        """Execute a single request attempt (no retries)."""
         session = self._get_session()
         url = URL.build(scheme="https", host=self.host, port=4343, path=uri)
 
@@ -417,11 +398,7 @@ class LaMetricDevice:
     # ------------------------------------------------------------------ #
 
     async def send_notification(self, notification: Notification) -> str:
-        """Queue a notification on the device and return its assigned ID.
-
-        Not retried automatically: a timed-out request may already have been
-        processed, and a retry would show the notification twice.
-        """
+        """Queue a notification on the device and return its assigned ID."""
         response = await self._handle_api_request(
             uri="/api/v2/device/notifications",
             method=hdrs.METH_POST,

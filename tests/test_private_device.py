@@ -5,7 +5,6 @@ import gzip
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-import aiohttp
 import pytest
 
 from lametric import (
@@ -699,7 +698,7 @@ def test_write_methods_send_expected_method_path_and_payload(
 
 
 # ---------------------------------------------------------------------------
-# download() - size guard and retries
+# download() - size guard
 # ---------------------------------------------------------------------------
 
 
@@ -717,42 +716,6 @@ def test_download_raises_when_exceeding_max_bytes() -> None:
 
         with pytest.raises(LaMetricPrivateApiError, match="larger than"):
             await device.download("http://1.2.3.4/big", max_bytes=5)
-
-    asyncio.run(run())
-
-
-def test_download_retries_on_connection_error_then_succeeds() -> None:
-    async def run() -> None:
-        async def iter_chunks() -> Any:
-            yield b"ok"
-
-        response = MagicMock()
-        response.status = 200
-        response.content.iter_chunked = MagicMock(return_value=iter_chunks())
-
-        class FailThenSucceedCtx:
-            def __init__(self, raise_once: list[bool]) -> None:
-                self._raise_once = raise_once
-
-            async def __aenter__(self) -> MagicMock:
-                if self._raise_once.pop(0):
-                    raise aiohttp.ClientConnectionError("boom")
-                return response
-
-            async def __aexit__(self, *_exc_info: object) -> bool:
-                return False
-
-        raise_once = [True, False]
-        device = LaMetricPrivateDevice(host="1.2.3.4", key="k")
-        device.session = MagicMock()
-        device.session.get = MagicMock(
-            side_effect=lambda *a, **kw: FailThenSucceedCtx(raise_once)
-        )
-
-        body = await device.download("http://1.2.3.4/icon.png")
-
-        assert body == b"ok"
-        assert device.session.get.call_count == 2
 
     asyncio.run(run())
 

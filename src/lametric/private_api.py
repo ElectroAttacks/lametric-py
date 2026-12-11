@@ -36,7 +36,6 @@ from typing import Any, Self, cast
 from urllib.parse import quote
 
 import aiohttp
-import backoff
 from aiohttp import hdrs
 from mashumaro import field_options
 from mashumaro.config import BaseConfig
@@ -182,9 +181,6 @@ class LaMetricPrivateDevice:
 
         return headers
 
-    @backoff.on_exception(
-        backoff.expo, LaMetricPrivateApiConnectionError, max_tries=3, logger=logger
-    )
     async def _request(
         self,
         method: str,
@@ -195,8 +191,7 @@ class LaMetricPrivateDevice:
     ) -> JSONValue:
         """Execute a request against the private API and return the parsed body.
 
-        Retries up to three times on connection errors using exponential
-        backoff. Raises ``LaMetricPrivateApiAuthError`` on 401/403,
+        Raises ``LaMetricPrivateApiAuthError`` on 401/403,
         ``LaMetricPrivateApiError`` on other HTTP errors, and
         ``LaMetricPrivateApiConnectionError`` on network failures.
         """
@@ -249,15 +244,8 @@ class LaMetricPrivateDevice:
         except ValueError:
             return text
 
-    @backoff.on_exception(
-        backoff.expo, LaMetricPrivateApiConnectionError, max_tries=3, logger=logger
-    )
     async def download(self, url: str, max_bytes: int = 512 * 1024) -> bytes:
-        """Download a file the device serves (e.g. an icon image).
-
-        Retries up to three times on connection errors using exponential
-        backoff, matching ``_request()``.
-        """
+        """Download a file the device serves (e.g. an icon image)."""
         if self.session is None:
             self.session = aiohttp.ClientSession()
             self._close_session = True

@@ -13,7 +13,6 @@ from typing import (
 )
 
 import aiohttp
-import backoff
 from aiohttp import hdrs
 from mashumaro.mixins.orjson import DataClassORJSONMixin
 from yarl import URL
@@ -60,9 +59,6 @@ class LaMetricCloud:
     logger: Logger | None = None
     _close_session: bool = False
 
-    @backoff.on_exception(
-        backoff.expo, LaMetricConnectionError, max_tries=3, logger=logger
-    )
     async def _handle_api_request(
         self,
         uri: str,
